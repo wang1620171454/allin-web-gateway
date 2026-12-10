@@ -1,0 +1,57 @@
+name: Gateway Autopilot
+
+on:
+  schedule:
+    - cron: '*/20 * * * *'
+    - cron: '5 0 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: gateway-autopilot
+  cancel-in-progress: false
+
+jobs:
+  wake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Keepalive
+        run: |
+          code=$(curl -sS -o /tmp/health.json -w '%{http_code}' --retry 3 --retry-delay 5 --max-time 60 "$KEEPALIVE_URL" || true)
+          echo "health HTTP $code"
+          cat /tmp/health.json 2>/dev/null || true
+          if [ "$code" != "200" ]; then
+            echo "::error::Keepalive failed (HTTP $code) - check sharecode / gateway"
+            exit 1
+          fi
+        env:
+          KEEPALIVE_URL: ${{ secrets.GW_KEEPALIVE_URL }}
+
+      - name: Checkin and Activity patrol
+        run: |
+          code=$(curl -sS -o /tmp/cron.json -w '%{http_code}' --retry 2 --retry-delay 10 --max-time 300 "$CRON_URL" || true)
+          echo "cron HTTP $code"
+          cat /tmp/cron.json 2>/dev/null || true
+          if [ "$code" != "200" ]; then
+            echo "::error::Checkin patrol failed (HTTP $code)"
+            exit 1
+          fi
+        env:
+          CRON_URL: ${{ secrets.GW_CRON_URL }}
+
+      - name: Repo heartbeat
+        if: github.event.schedule == '5 0 1 * *'
+        run: |
+          git config user.name "gateway-autopilot"
+          git config user.email "autopilot@users.noreply.github.com"
+          printf '%s\n' "$(date -u +%FT%TZ)" > .autopilot-heartbeat
+          git add .autopilot-heartbeat
+          if git diff --cached --quiet; then
+            echo "heartbeat unchanged, skip"
+          else
+            git commit -m "chore: autopilot heartbeat $(date -u +%F)"
+            git push
+          fi
